@@ -393,4 +393,30 @@ TEST(Imgproc_MatchTemplate, bug_21786)
     EXPECT_NEAR(0.0, cv::norm(result, cv::NORM_INF), 1e-6);
 }
 
+TEST(Imgproc_MatchTemplate, ccoeff_normed_binary_masks)
+{
+    RNG rng(42);
+    Mat image(311, 285, CV_32FC3);
+    rng.fill(image, RNG::UNIFORM, 0.f, 16.f);
+    Mat templ = image(Rect(17, 11, 43, 51)).clone();
+
+    Mat mask8(templ.size(), CV_8U);
+    rng.fill(mask8, RNG::UNIFORM, 0, 2);
+
+    Mat mask32, maskBool;
+    mask8.convertTo(mask32, CV_32F);
+    mask8.convertTo(maskBool, CV_Bool);
+    mask8 *= 255;
+
+    Mat reference, actual8, actualBool;
+    matchTemplate(image, templ, reference, TM_CCOEFF_NORMED, mask32);
+    matchTemplate(image, templ, actual8, TM_CCOEFF_NORMED, mask8);
+    matchTemplate(image, templ, actualBool, TM_CCOEFF_NORMED, maskBool);
+    ASSERT_TRUE(checkRange(reference));
+    ASSERT_TRUE(checkRange(actual8));
+    ASSERT_TRUE(checkRange(actualBool));
+    EXPECT_EQ(0.0, norm(reference, actual8, NORM_INF));
+    EXPECT_EQ(0.0, norm(reference, actualBool, NORM_INF));
+}
+
 }} // namespace

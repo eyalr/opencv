@@ -748,6 +748,12 @@ static Mat sumChannels( const Mat& e, int rows )
     return r.reshape(1, rows);
 }
 
+static bool overlapsStorage( const Mat& a, const Mat& b )
+{
+    const std::less<const uchar*> before;
+    return before(a.datastart, b.dataend) && before(b.datastart, a.dataend);
+}
+
 static void matchTemplateMask( InputArray _img, InputArray _templ, OutputArray _result, int method, InputArray _mask )
 {
     CV_Assert(_mask.depth() == CV_8U || _mask.depth() == CV_Bool || _mask.depth() == CV_32F);
@@ -757,6 +763,7 @@ static void matchTemplateMask( InputArray _img, InputArray _templ, OutputArray _
               _img.size().width >= _templ.size().width);
 
     Mat img = _img.getMat(), templ = _templ.getMat(), mask = _mask.getMat();
+    const bool binaryMask = mask.depth() == CV_8U || mask.depth() == CV_Bool;
 
     if (img.depth() == CV_8U)
     {
@@ -855,11 +862,23 @@ static void matchTemplateMask( InputArray _img, InputArray _templ, OutputArray _
             //                  + CCorr(I, M)/sum(M)*{ sum(M^2) / sum(M) * CCorr(I,M)
             //                  - 2 * CCorr(I, M^2) } }
             Mat norm_imgx(corrSize, CV_32F);
-            Mat mask2 = mask.mul(mask);
-            Scalar mask2_sum = sum(mask2);
-            Mat img_mask2_corr(corrSize, img.type());
-            crossCorrImgSq(img, mask2, norm_imgx);
-            crossCorr(img, mask2, img_mask2_corr, Point(0,0), 0, 0);
+            Scalar mask2_sum;
+            Mat img_mask2_corr;
+            if (binaryMask && !overlapsStorage(result, img))
+            {
+                // Boolean and thresholded masks have M^2 == M.
+                mask2_sum = mask_sum;
+                crossCorrImgSq(img, mask, norm_imgx);
+                img_mask2_corr = img_mask_corr;
+            }
+            else
+            {
+                Mat mask2 = mask.mul(mask);
+                mask2_sum = sum(mask2);
+                img_mask2_corr.create(corrSize, img.type());
+                crossCorrImgSq(img, mask2, norm_imgx);
+                crossCorr(img, mask2, img_mask2_corr, Point(0,0), 0, 0);
+            }
             Mat temp_res1;
             multiply(img_mask_corr, Scalar(1.0, 1.0, 1.0, 1.0).div(mask_sum), temp_res1);
             Mat temp_res2;
