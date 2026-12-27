@@ -681,6 +681,11 @@ void DftPlan::fillTables(T* dst, size_t ntw, bool need_rtw, bool need_dct, bool 
         DftStage& st = p.stages[s];
         int r = st.radix, L = st.span, ts = st.tw_stride;
         st.cs = st.sn = 0;
+        if (st.bluestein && L == 1)
+        {
+            st.tw_re = st.tw_im = 0;
+            continue;
+        }
         if (static_stages)
         {
             CV_DbgAssert((r == 4 || r == 8) && dftIsPow2(L) && L >= 4 && L*r <= 1024 && ts == L);
@@ -693,7 +698,7 @@ void DftPlan::fillTables(T* dst, size_t ntw, bool need_rtw, bool need_dct, bool 
         cur = twi + (r - 1)*ts;
         fillStageTwiddles<T>(gen, r, L, ts, twr, twi);
         st.tw_re = twr; st.tw_im = twi;
-        if (r >= 7)
+        if (r >= 7 && !st.bluestein)
         {
             // r entries (not h*h): the butterfly walks them with the cyclic index p*k mod r
             T* cs = cur; T* sn = cur + r;
@@ -749,6 +754,129 @@ void DftPlan::fillTables(T* dst, size_t ntw, bool need_rtw, bool need_dct, bool 
 // instead of streaming the whole array through the cache once per stage.
 enum { DFT_CHUNK_BYTES = 1 << 15 };
 
+static void runDft(const OcvDftOptions& c, const void* src, size_t sstep,
+                   void* dst, size_t dstep, bool complex_io);
+
+// The chirp exp(-pi*i*j*j/r) converts a radix-r DFT into a linear convolution.
+// Reuse a smooth C2C plan and share the chirp and transformed kernel across
+// the stage's butterflies.
+struct DftBluestein
+{
+    DftBluestein(int radix, int len, int depth, int vl, int vl128);
+
+    size_t workspaceSize() const { return fft.ws_bytes + dataBytes(); }
+
+    template<typename T>
+    void apply(const DftStage& st, int len, const uchar* sre, const uchar* sim,
+               uchar* dre, uchar* dim, uchar* scratch) const;
+
+private:
+    size_t dataBytes() const
+    {
+        const size_t elem_size = fft.depth == CV_32F ? sizeof(Complexf) : sizeof(Complexd);
+        return alignSize((size_t)fft.n*elem_size, 64);
+    }
+
+    template<typename T> void init(int radix);
+
+    DftPlan fft;
+    AutoBuffer<double> coefficients;
+};
+
+DftBluestein::DftBluestein(int radix, int len, int depth, int vl, int vl128)
+{
+    fft.build(DFT_KIND_C2C, len, depth, vl, vl128);
+    if (depth == CV_32F)
+        init<float>(radix);
+    else
+        init<double>(radix);
+}
+
+template<typename T>
+void DftBluestein::init(int radix)
+{
+    const int n = fft.n;
+    coefficients.allocate(((size_t)radix + n)*sizeof(Complex<T>)/sizeof(double));
+    Complex<T>* chirp = reinterpret_cast<Complex<T>*>(coefficients.data());
+    Complex<T>* kernel = chirp + radix;
+    std::fill(kernel + radix, kernel + n - radix + 1, Complex<T>());
+
+    DftTwiddleGen twiddles;
+    twiddles.init(2*radix);
+    for (int i = 0; i < radix; ++i)
+    {
+        double re, im;
+        twiddles.get((int)((int64)i*i % (2*radix)), re, im);
+        chirp[i] = Complex<T>((T)re, (T)im);
+        kernel[i] = chirp[i].conj();
+        if (i)
+            kernel[n - i] = kernel[i];
+    }
+
+    AutoBuffer<uchar> scratch(fft.ws_bytes);
+    OcvDftOptions opts;
+    opts.plan = &fft;
+    opts.kernels = &getDFTKernels(fft.depth);
+    opts.workspace = scratch.data();
+    opts.scale = 1./n;  // fold the inverse convolution's scaling into the kernel
+    runDft(opts, kernel, 1, kernel, 1, false);
+}
+
+template<typename T>
+void DftBluestein::apply(const DftStage& st, int len, const uchar* src_re, const uchar* src_im,
+                         uchar* dst_re, uchar* dst_im, uchar* scratch) const
+{
+    const int r = st.radix, span = st.span;
+    const T* sre = reinterpret_cast<const T*>(src_re);
+    const T* sim = reinterpret_cast<const T*>(src_im);
+    T* dre = reinterpret_cast<T*>(dst_re);
+    T* dim = reinterpret_cast<T*>(dst_im);
+    const T* tw_re = static_cast<const T*>(st.tw_re);
+    const T* tw_im = static_cast<const T*>(st.tw_im);
+    const Complex<T>* chirp = reinterpret_cast<const Complex<T>*>(coefficients.data());
+    const Complex<T>* kernel = chirp + r;
+    Complex<T>* data = reinterpret_cast<Complex<T>*>(scratch);
+
+    OcvDftOptions opts;
+    opts.plan = &fft;
+    opts.kernels = &getDFTKernels(fft.depth);
+    opts.workspace = scratch + dataBytes();
+    opts.scale = 1.;
+    for (int base = 0; base < len; base += r*span)
+    {
+        for (int j = 0; j < span; ++j)
+        {
+            const int first = base + j;
+            data[0] = Complex<T>(sre[first], sim[first]);
+            for (int i = 1; i < r; ++i)
+            {
+                const int index = first + i*span;
+                Complex<T> value(sre[index], sim[index]);
+                if (j)
+                {
+                    const size_t tw = (size_t)(i - 1)*st.tw_stride + j;
+                    value = value*Complex<T>(tw_re[tw], tw_im[tw]);
+                }
+                data[i] = value*chirp[i];
+            }
+            std::fill(data + r, data + fft.n, Complex<T>());
+            opts.isInverse = false;
+            runDft(opts, data, 1, data, 1, false);
+            for (int i = 0; i < fft.n; ++i)
+                data[i] = data[i]*kernel[i];
+            opts.isInverse = true;
+            runDft(opts, data, 1, data, 1, false);
+            for (int i = 0; i < r; ++i)
+            {
+                const Complex<T> value = data[i]*chirp[i];
+                const int index = first + i*span;
+                dre[index] = value.re;
+                dim[index] = value.im;
+            }
+        }
+    }
+}
+
 // See dxt.hpp for the contract (in particular where `vl` and `vl128` must come from).
 void DftPlan::build(int _kind, int _n, int _depth, int _vl, int _vl128, bool with_workspace)
 {
@@ -766,6 +894,7 @@ void DftPlan::build(int _kind, int _n, int _depth, int _vl, int _vl128, bool wit
     p.real_input = kind == DFT_KIND_R2C && (n & 1) != 0;
     p.need_tmp = kind == DFT_KIND_C2R || kind == DFT_KIND_DCT || kind == DFT_KIND_IDCT;
     p.pingpong = false;
+    p.convolutions.clear();
 
     int radices[DFT_MAX_STAGES], nst = 0;
     int r0 = dftFactorize(nc, radices, nst);
@@ -775,28 +904,39 @@ void DftPlan::build(int _kind, int _n, int _depth, int _vl, int _vl128, bool wit
     // stages
     int L = r0, max_h = 0;
     size_t ntw = 0;
-    int vl128 = _vl128;
+    size_t convolution_ws = 0;
     for (int s = 0; s < nst; s++)
     {
         DftStage& st = p.stages[s];
         int r = radices[s];
+        const int lanes = L >= vl ? vl : L >= _vl128 ? _vl128 : 1;
         st.radix = r; st.span = L; st.ngroups = nc/(r*L);
+        st.bluestein = 0;
+        // The direct butterfly processes several lanes at once, whereas the
+        // convolution transforms them one by one. Allow a higher crossover
+        // when the stage can use wider vectors.
+        const int min_radix = lanes == 1 ? 257 : 128 + 64*lanes;
+        if (r >= min_radix && (size_t)nc <= SIZE_MAX/(32*esz))
+        {
+            const int len = getOptimalDFTSize(2*r - 1);
+            // The nested plan must satisfy the same length and workspace limits.
+            if (len > 0 && len < (1 << 28) && (size_t)len <= SIZE_MAX/(16*esz))
+            {
+                Ptr<DftBluestein> plan = makePtr<DftBluestein>(r, len, depth, vl, _vl128);
+                st.bluestein = plan.get();
+                p.convolutions.push_back(plan);
+                convolution_ws = std::max(convolution_ws, plan->workspaceSize());
+            }
+        }
         // 4K-aliasing: with a span of a 4 KB multiple all r-1 leg tables (and the r data legs)
         // of one butterfly map to the same L1 set; one line of padding per leg spreads them
         st.tw_stride = L + ((L*esz & 4095) == 0 ? (int)(64/esz) : 0);
-        if (vl > 1 && L >= vl)
+        if (!st.bluestein && lanes > 1)
         {
-            st.mode = DFT_STAGE_FULL;
-            st.steps_per_group = (L + vl - 1)/vl;
-            if (L % vl != 0)
+            st.mode = lanes == vl ? DFT_STAGE_FULL : DFT_STAGE_SIMD128;
+            st.steps_per_group = (L + lanes - 1)/lanes;
+            if (L % lanes != 0)
                 p.pingpong = true;   // back-off clamp => overlapping stores => must be out-of-place
-        }
-        else if (vl128 > 1 && vl128 < vl && L >= vl128)
-        {
-            st.mode = DFT_STAGE_SIMD128;
-            st.steps_per_group = (L + vl128 - 1)/vl128;
-            if (L % vl128 != 0)
-                p.pingpong = true;
         }
         else
         {
@@ -804,8 +944,9 @@ void DftPlan::build(int _kind, int _n, int _depth, int _vl, int _vl128, bool wit
             st.steps_per_group = L;
         }
         st.nsteps = st.ngroups*st.steps_per_group;
-        ntw += 2*(size_t)(r - 1)*st.tw_stride;
-        if (r >= 7)
+        if (!st.bluestein || L > 1)
+            ntw += 2*(size_t)(r - 1)*st.tw_stride;
+        if (r >= 7 && !st.bluestein)
         {
             ntw += 2*(size_t)r;
             max_h = std::max(max_h, (r - 1)/2);
@@ -834,7 +975,7 @@ void DftPlan::build(int _kind, int _n, int _depth, int _vl, int _vl128, bool wit
     p.pair1_ofs = two_pairs ? pair_bytes : 0;
     p.scratch_ofs = pair_bytes*(two_pairs ? 2 : 1);
     size_t scratch_bytes = 4*(size_t)max_h*std::max(vl, 1)*esz;
-    p.ws_bytes = p.scratch_ofs + scratch_bytes + 64;
+    p.ws_bytes = p.scratch_ofs + std::max(scratch_bytes, convolution_ws) + 64;
 
     // ONE allocation for the generated tables, the permutation and (optionally) the owner's
     // workspace (see the note in dxt.hpp)
@@ -889,12 +1030,20 @@ void DftPlan::build(int _kind, int _n, int _depth, int _vl, int _vl128, bool wit
 static inline void runStage(const DFTKernels& k, const DftStage& st0, int i0, int len, size_t esz,
                             const uchar* sre, const uchar* sim, uchar* dre, uchar* dim, uchar* scratch)
 {
+    size_t ofs = (size_t)i0*esz;
+    if (st0.bluestein)
+    {
+        if (esz == sizeof(float))
+            st0.bluestein->apply<float>(st0, len, sre + ofs, sim + ofs, dre + ofs, dim + ofs, scratch);
+        else
+            st0.bluestein->apply<double>(st0, len, sre + ofs, sim + ofs, dre + ofs, dim + ofs, scratch);
+        return;
+    }
     DftStage st = st0;
     st.ngroups = len/(st.radix*st.span);
     st.nsteps = st.ngroups*st.steps_per_group;
     DftStageFunc fn = st.radix == 4 ? k.radix4 : st.radix == 8 ? k.radix8 : st.radix == 3 ? k.radix3 :
                       st.radix == 5 ? k.radix5 : k.radixOdd;
-    size_t ofs = (size_t)i0*esz;
     fn(st, sre + ofs, sim + ofs, dre + ofs, dim + ofs, scratch);
 }
 

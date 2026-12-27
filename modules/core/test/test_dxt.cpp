@@ -1319,8 +1319,9 @@ static std::vector<int> dxtSweepSizes()
         if (m == 1)
             sizes.push_back(n);
     }
-    // odd and prime lengths (generic odd radix, r0 = 1/3/5 first stages, radix >= 127 tables)
-    static const int extra[] = { 7, 11, 13, 14, 21, 22, 26, 49, 57, 77, 98, 121, 143, 154, 242, 257, 284, 338, 1001, 1009, 1136, 2018 };
+    // Odd and mixed-radix lengths, including large prime factors in common image widths.
+    static const int extra[] = { 7, 11, 13, 14, 21, 22, 26, 49, 57, 77, 98, 121, 127, 143, 154,
+                                 242, 257, 284, 338, 683, 719, 1001, 1009, 1136, 1279, 1366, 2018 };
     for (size_t i = 0; i < sizeof(extra)/sizeof(extra[0]); i++)
         sizes.push_back(extra[i]);
     return sizes;
@@ -1429,7 +1430,7 @@ TEST(Core_DFT, sweep_1d)
 TEST(Core_DFT, sweep_rows)
 {
     RNG& rng = cvtest::TS::ptr()->get_rng();
-    static const int sizes[] = { 1, 2, 3, 4, 5, 6, 8, 12, 15, 16, 30, 64, 100, 128, 243, 256, 1000, 1024 };
+    static const int sizes[] = { 1, 2, 3, 4, 5, 6, 8, 12, 15, 16, 30, 64, 100, 127, 128, 243, 256, 683, 1000, 1024, 1366 };
     for (size_t si = 0; si < sizeof(sizes)/sizeof(sizes[0]); si++)
     {
         int n = sizes[si], rows = 5;
@@ -1511,7 +1512,7 @@ TEST(Core_DFT, parallel_large)
     RNG& rng = cvtest::TS::ptr()->get_rng();
     int nthreads0 = getNumThreads();
     // the 2D sizes keep >= 2 stripes in every pass of dftParallelStripes (rows, column batches, DCT lines)
-    static const int sizes[][2] = { {512, 512}, {350, 750}, {1, 1 << 20}, {1 << 18, 1}, {513, 1000} };
+    static const int sizes[][2] = { {512, 512}, {350, 750}, {1, 1 << 20}, {1 << 18, 1}, {513, 1000}, {683, 384} };
     for (size_t si = 0; si < sizeof(sizes)/sizeof(sizes[0]); si++)
     {
         int rows = sizes[si][0], cols = sizes[si][1];

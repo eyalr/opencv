@@ -53,6 +53,8 @@ enum DftStageMode
 
 enum { DFT_MAX_STAGES = 40 };
 
+struct DftBluestein;
+
 struct DftStage
 {
     int radix;          // 3, 4, 5, 8 or an odd number >= 7
@@ -71,6 +73,7 @@ struct DftStage
     // the butterfly addresses them with the cyclic index m = p*k mod radix
     const void* cs;
     const void* sn;
+    const DftBluestein* bluestein; // optional convolution plan for a large odd radix
 };
 
 struct DftPlan
@@ -88,6 +91,7 @@ struct DftPlan
     int nchunk_stages;  // leading stages run chunk by chunk (chunk = stages[nchunk_stages].span); 0 = none
     int nstages;
     DftStage stages[DFT_MAX_STAGES];
+    std::vector<Ptr<DftBluestein> > convolutions; // owns the optional plans referenced by stages
     // first_radix == 1: 2*nc element indices into the (real-typed) source (re index, im index);
     // first_radix > 1: nc/first_radix output positions (g*first_radix) of the input columns j.
     // Points into `buf` or into the static tables.
