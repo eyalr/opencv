@@ -41,6 +41,8 @@
 
 #include "test_precomp.hpp"
 
+#include <limits>
+
 namespace opencv_test { namespace {
 
 TEST(Imgproc_MatchTemplate, bug_9597) {
@@ -415,8 +417,148 @@ TEST(Imgproc_MatchTemplate, ccoeff_normed_binary_masks)
     ASSERT_TRUE(checkRange(reference));
     ASSERT_TRUE(checkRange(actual8));
     ASSERT_TRUE(checkRange(actualBool));
-    EXPECT_EQ(0.0, norm(reference, actual8, NORM_INF));
-    EXPECT_EQ(0.0, norm(reference, actualBool, NORM_INF));
+    EXPECT_EQ(0.0, cv::norm(reference, actual8, NORM_INF));
+    EXPECT_EQ(0.0, cv::norm(reference, actualBool, NORM_INF));
+}
+
+TEST(Imgproc_MatchTemplate, normalized_rectangular_masks)
+{
+    RNG rng(227);
+    Mat storage(356, 392, CV_8UC1);
+    rng.fill(storage, RNG::UNIFORM, 0, 256);
+    const Mat image = storage(Rect(7, 6, 368, 340));
+    const Size templSize(105, 99);
+    const Size resultSize = image.size() - templSize + Size(1, 1);
+    const Point last(resultSize.width - 1, resultSize.height - 1);
+
+    const Rect supports[] = {Rect(Point(), templSize), Rect(23, 14, 13, 17)};
+    for (const auto& support : supports)
+    {
+        SCOPED_TRACE(cv::format("support: %dx%d at (%d,%d)",
+                                support.width, support.height, support.x, support.y));
+        Mat patternStorage(templSize.height + 6, templSize.width + 7, CV_8UC1);
+        Mat pattern = patternStorage(Rect(Point(3, 2), templSize));
+        rng.fill(pattern, RNG::UNIFORM, 0, 256);
+        image(Rect(last + support.tl(), support.size())).copyTo(pattern(support));
+        Mat maskStorage = Mat::zeros(patternStorage.size(), CV_8UC1);
+        Mat mask = maskStorage(Rect(Point(3, 2), templSize));
+        mask(support).setTo(Scalar(173));
+        Mat mask32 = Mat::zeros(mask.size(), CV_32F);
+        mask32(support).setTo(Scalar(1));
+
+        for (int method : {TM_CCORR_NORMED, TM_CCOEFF_NORMED})
+        {
+            SCOPED_TRACE(method);
+            Mat reference;
+            matchTemplate(image, pattern, reference, method, mask32);
+
+            Mat resultStorage(resultSize.height + 4, resultSize.width + 5, CV_32F, Scalar(-71));
+            Mat actual = resultStorage(Rect(Point(2, 2), resultSize));
+            matchTemplate(image, pattern, actual, method, mask);
+            ASSERT_EQ(resultSize, actual.size());
+            EXPECT_TRUE(checkRange(actual));
+            EXPECT_LE(cv::norm(reference, actual, NORM_INF), 2e-5);
+            EXPECT_EQ(-71.f, resultStorage.at<float>(0, 0));
+
+            Point peak;
+            minMaxLoc(actual, nullptr, nullptr, nullptr, &peak);
+            EXPECT_EQ(last, peak);
+        }
+    }
+}
+
+static void expectSameMaskedScores(const Mat& image, const Mat& pattern, const Mat& mask, int method)
+{
+    Mat mask32;
+    cv::compare(mask, Scalar(0), mask32, CMP_NE);
+    mask32.convertTo(mask32, CV_32F, 1. / 255.);
+    Mat reference, actual;
+    matchTemplate(image, pattern, reference, method, mask32);
+    matchTemplate(image, pattern, actual, method, mask);
+    ASSERT_EQ(reference.size(), actual.size());
+
+    for (int y = 0; y < reference.rows; ++y)
+        for (int x = 0; x < reference.cols; ++x)
+        {
+            const float expected = reference.at<float>(y, x);
+            const float value = actual.at<float>(y, x);
+            if (cvIsNaN(expected))
+                EXPECT_TRUE(cvIsNaN(value)) << Point(x, y);
+            else
+                EXPECT_EQ(expected, value) << Point(x, y);
+        }
+}
+
+TEST(Imgproc_MatchTemplate, normalized_rectangular_mask_fallbacks)
+{
+    RNG rng(47);
+    // Keep these cases large enough to reach the coefficient variance checks.
+    Mat image(106, 117, CV_8UC1), pattern(11, 9, CV_8UC1);
+    rng.fill(image, RNG::UNIFORM, 0, 256);
+    rng.fill(pattern, RNG::UNIFORM, 0, 256);
+    Mat opaque(pattern.size(), CV_8UC1, Scalar(255));
+    Mat holed = opaque.clone();
+    holed.at<uchar>(2, 2) = 0;
+
+    const Mat nearFlat(image.size(), CV_8UC1, Scalar(142));
+    Mat almostConstant = nearFlat.clone();
+    almostConstant.at<uchar>(2, 1) = 143;
+    expectSameMaskedScores(almostConstant, pattern, opaque, TM_CCOEFF_NORMED);
+    Mat flatPattern(pattern.size(), CV_8UC1, Scalar(137));
+    expectSameMaskedScores(image, flatPattern, opaque, TM_CCOEFF_NORMED);
+
+    const Mat zeroImage = Mat::zeros(image.size(), CV_8UC1);
+    const Mat zeroPattern = Mat::zeros(pattern.size(), CV_8UC1);
+    expectSameMaskedScores(zeroImage, pattern, opaque, TM_CCORR_NORMED);
+    expectSameMaskedScores(image, zeroPattern, opaque, TM_CCORR_NORMED);
+    Mat weakWindow(image.size(), CV_8UC1, Scalar(250));
+    weakWindow(Rect(Point(20, 15), pattern.size())).setTo(Scalar(1));
+    expectSameMaskedScores(weakWindow, pattern, opaque, TM_CCORR_NORMED);
+    expectSameMaskedScores(image, pattern, zeroPattern, TM_CCOEFF_NORMED);
+    expectSameMaskedScores(image, pattern, holed, TM_CCOEFF_NORMED);
+    expectSameMaskedScores(image, pattern, opaque, TM_SQDIFF_NORMED);
+
+    Mat colorImage(image.size(), CV_8UC3), colorPattern(pattern.size(), CV_8UC3);
+    rng.fill(colorImage, RNG::UNIFORM, 0, 256);
+    rng.fill(colorPattern, RNG::UNIFORM, 0, 256);
+    expectSameMaskedScores(colorImage, colorPattern, opaque, TM_CCOEFF_NORMED);
+
+    Mat floatImage, floatPattern;
+    image.convertTo(floatImage, CV_32F);
+    pattern.convertTo(floatPattern, CV_32F);
+    floatPattern.at<float>(1, 2) = std::numeric_limits<float>::quiet_NaN();
+    expectSameMaskedScores(floatImage, floatPattern, opaque, TM_CCORR_NORMED);
+}
+
+TEST(Imgproc_MatchTemplate, ccoeff_normed_small_rectangular_mask)
+{
+    RNG rng(489);
+    Mat pattern(12, 14, CV_8UC1), mask(pattern.size(), CV_8UC1, Scalar(173));
+    rng.fill(pattern, RNG::UNIFORM, 0, 256);
+    for (const Size size : {Size(80, 72), Size(128, 64)})
+    {
+        Mat image(size, CV_8UC1);
+        rng.fill(image, RNG::UNIFORM, 0, 256);
+        expectSameMaskedScores(image, pattern, mask, TM_CCOEFF_NORMED);
+    }
+}
+
+TEST(Imgproc_MatchTemplate, normalized_rectangular_mask_output_overlap)
+{
+    const Size imageSize(47, 36), templSize(15, 13);
+    const Size resultSize = imageSize - templSize + Size(1, 1);
+    std::vector<float> storage(resultSize.area());
+    Mat image(imageSize, CV_8UC1, storage.data());
+    Mat actual(resultSize, CV_32F, storage.data());
+    RNG rng(177);
+    rng.fill(image, RNG::UNIFORM, 0, 256);
+    const Mat pattern = image(Rect(Point(19, 9), templSize)).clone();
+    Mat mask(templSize, CV_8UC1, Scalar(255));
+
+    Mat reference;
+    matchTemplate(image.clone(), pattern, reference, TM_CCORR_NORMED, mask);
+    matchTemplate(image, pattern, actual, TM_CCORR_NORMED, mask);
+    EXPECT_LE(cv::norm(reference, actual, NORM_INF), 2e-5);
 }
 
 }} // namespace

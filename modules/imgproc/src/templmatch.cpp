@@ -42,6 +42,8 @@
 #include "precomp.hpp"
 #include "opencl_kernels_imgproc.hpp"
 
+#include <climits>
+
 ////////////////////////////////////////////////// matchTemplate //////////////////////////////////////////////////////////
 
 namespace cv
@@ -528,12 +530,21 @@ static bool ocl_matchTemplate( InputArray _img, InputArray _templ, OutputArray _
 
 #include "opencv2/core/hal/hal.hpp"
 
-void crossCorr( const Mat& img, const Mat& _templ, Mat& corr,
-                Point anchor, double delta, int borderType )
+static Size crossCorrDFTSize(Size templ, Size corr)
 {
     const double blockScale = 4.5;
     const int minBlockSize = 256;
+    const int width = std::min(corr.width,
+        std::max(cvRound(templ.width * blockScale), minBlockSize - templ.width + 1));
+    const int height = std::min(corr.height,
+        std::max(cvRound(templ.height * blockScale), minBlockSize - templ.height + 1));
+    return Size(std::max(getOptimalDFTSize(width + templ.width - 1), 2),
+                getOptimalDFTSize(height + templ.height - 1));
+}
 
+static void crossCorr(const Mat& img, const Mat& _templ, Mat& corr,
+                      Point anchor, double delta, int borderType, Size singleBlockLimit)
+{
     Mat templ = _templ;
     int depth = img.depth(), cn = img.channels();
     int tdepth = templ.depth(), tcn = templ.channels();
@@ -554,25 +565,18 @@ void crossCorr( const Mat& img, const Mat& _templ, Mat& corr,
     CV_Assert( ccn == 1 || delta == 0 );
 
     int maxDepth = depth > CV_8S ? CV_64F : std::max(std::max(CV_32F, tdepth), cdepth);
-    Size blocksize, dftsize;
+    Size dftsize = crossCorrDFTSize(templ.size(), corr.size());
+    if (img.cols <= singleBlockLimit.width && img.rows <= singleBlockLimit.height)
+    {
+        const Size whole(std::max(getOptimalDFTSize(img.cols), 2), getOptimalDFTSize(img.rows));
+        if (whole.width <= singleBlockLimit.width && whole.height <= singleBlockLimit.height)
+            dftsize = whole;
+    }
+    if (dftsize.width <= 0 || dftsize.height <= 0)
+        CV_Error(cv::Error::StsOutOfRange, "the input arrays are too big");
 
-    blocksize.width = cvRound(templ.cols*blockScale);
-    blocksize.width = std::max( blocksize.width, minBlockSize - templ.cols + 1 );
-    blocksize.width = std::min( blocksize.width, corr.cols );
-    blocksize.height = cvRound(templ.rows*blockScale);
-    blocksize.height = std::max( blocksize.height, minBlockSize - templ.rows + 1 );
-    blocksize.height = std::min( blocksize.height, corr.rows );
-
-    dftsize.width = std::max(getOptimalDFTSize(blocksize.width + templ.cols - 1), 2);
-    dftsize.height = getOptimalDFTSize(blocksize.height + templ.rows - 1);
-    if( dftsize.width <= 0 || dftsize.height <= 0 )
-        CV_Error( cv::Error::StsOutOfRange, "the input arrays are too big" );
-
-    // recompute block size
-    blocksize.width = dftsize.width - templ.cols + 1;
-    blocksize.width = MIN( blocksize.width, corr.cols );
-    blocksize.height = dftsize.height - templ.rows + 1;
-    blocksize.height = MIN( blocksize.height, corr.rows );
+    const Size blocksize(std::min(dftsize.width - templ.cols + 1, corr.cols),
+                         std::min(dftsize.height - templ.rows + 1, corr.rows));
 
     Mat dftTempl( dftsize.height*tcn, dftsize.width, maxDepth );
 
@@ -734,6 +738,12 @@ void crossCorr( const Mat& img, const Mat& _templ, Mat& corr,
     parallel_for_(Range(0, tileCount), processTiles, tileCount);
 }
 
+void crossCorr( const Mat& img, const Mat& templ, Mat& corr,
+                Point anchor, double delta, int borderType )
+{
+    crossCorr(img, templ, corr, anchor, delta, borderType, Size());
+}
+
 static void crossCorrImgSq( const Mat& img, const Mat& mask2, Mat& dst )
 {
     crossCorr(img.mul(img), mask2, dst, Point(0, 0), 0, 0);
@@ -754,6 +764,129 @@ static bool overlapsStorage( const Mat& a, const Mat& b )
     return before(a.datastart, b.dataend) && before(b.datastart, a.dataend);
 }
 
+template<typename T>
+static T integralWindowSum(const T* top, const T* bottom, int x, int width)
+{
+    return (bottom[x + width] - bottom[x]) - (top[x + width] - top[x]);
+}
+
+static bool matchTemplateRectMask(const Mat& img, const Mat& templ, OutputArray result,
+                                  int method, const Mat& mask)
+{
+    const bool centered = method == TM_CCOEFF_NORMED;
+    // Keep all sample sums representable in the signed 32-bit integral image.
+    if ((!centered && method != TM_CCORR_NORMED) ||
+        img.type() != CV_8UC1 || mask.type() != CV_8UC1 ||
+        img.total() > static_cast<size_t>(INT_MAX / UCHAR_MAX))
+        return false;
+
+    // Small coefficient matches do not amortize the window variance checks.
+    if (centered && img.total() <= 8192)
+        return false;
+
+    const Rect support = boundingRect(mask);
+    if (support.empty() || countNonZero(mask) != support.area())
+        return false;
+
+    const Size corrSize = matchResultSize(img.size(), templ.size());
+    // Move the source origin with the mask, but keep the original legal offsets.
+    const Mat image = img(Rect(support.tl(), corrSize + support.size() - Size(1, 1)));
+    const Mat pattern = templ(support);
+    const double area = support.area();
+    const double average = centered ? mean(pattern)[0] : 0.;
+    const double energy = norm(pattern, NORM_L2SQR);
+    const double patternNorm2 = energy - area * average * average;
+
+    // The general masked path uses float moments. Keep its behavior when
+    // subtracting those moments loses substantial precision, or a norm is zero.
+    const double relativeFloor = 1e-3;
+    const double varianceFloor = centered ? relativeFloor : 0.;
+    if (patternNorm2 <= varianceFloor * energy)
+        return false;
+
+    Mat sums, squaredSums;
+    integral(image, sums, squaredSums, CV_32S, CV_64F);
+    // Very weak windows in a bright image can expose roundoff from the
+    // lower-precision numerator DFT. Keep the existing path for them as well.
+    const double minWindowNorm2 = relativeFloor * area *
+        squaredSums.at<double>(image.rows, image.cols) / static_cast<double>(image.total());
+    Mat denominators;
+    const double invArea = 1. / area;
+    const auto checkWindows = [&](int stepX, int stepY, bool computeDenominators)
+    {
+        for (int y = 0; y < corrSize.height; y += stepY)
+        {
+            const int* top = sums.ptr<int>(y);
+            const int* bottom = sums.ptr<int>(y + support.height);
+            const double* top2 = squaredSums.ptr<double>(y);
+            const double* bottom2 = squaredSums.ptr<double>(y + support.height);
+            float* denom = computeDenominators ? denominators.ptr<float>(y) : nullptr;
+            for (int x = 0; x < corrSize.width; x += stepX)
+            {
+                const double sum2 = integralWindowSum(top2, bottom2, x, support.width);
+                const double sum1 = centered ? integralWindowSum(top, bottom, x, support.width) : 0.;
+                const double windowNorm2 = sum2 - sum1 * sum1 * invArea;
+                if (windowNorm2 <= std::max(varianceFloor * sum2, minWindowNorm2))
+                    return false;
+                if (denom)
+                    denom[x] = static_cast<float>(std::sqrt(patternNorm2 * windowNorm2));
+            }
+        }
+        return true;
+    };
+
+    // Sample overlapping windows first to reject large flat regions before
+    // allocating denominators. The dense pass still checks every window.
+    if (centered && !checkWindows(std::max(2, support.width / 2),
+                                  std::max(2, support.height / 2), false))
+        return false;
+    denominators.create(corrSize, CV_32F);
+    if (!checkWindows(1, 1, true))
+        return false;
+
+    Mat kernel = pattern;
+    double bias = 0.;
+    if (centered)
+    {
+        pattern.convertTo(kernel, CV_32F, 1., -average);
+        bias = mean(kernel)[0]; // Correct the residual mean after float conversion.
+    }
+
+    squaredSums.release();
+    if (bias == 0.)
+        sums.release();
+
+    result.create(corrSize, CV_32F);
+    Mat dst = result.getMat();
+    const bool aliased = overlapsStorage(dst, img) || overlapsStorage(dst, templ);
+    Mat corr = aliased ? Mat(corrSize, CV_32F) : dst;
+    // A crop can increase the number of DFT tiles. Use one tile if it fits
+    // within the transform dimensions used for the original template.
+    const Size dftLimit = support.size() == templ.size() ? Size() : crossCorrDFTSize(templ.size(), corrSize);
+    crossCorr(image, kernel, corr, Point(), 0., BORDER_ISOLATED, dftLimit);
+
+    if (bias == 0.)
+        divide(corr, denominators, corr);
+    else
+    {
+        for (int y = 0; y < corrSize.height; ++y)
+        {
+            const int* top = sums.ptr<int>(y);
+            const int* bottom = sums.ptr<int>(y + support.height);
+            const float* denom = denominators.ptr<float>(y);
+            float* values = corr.ptr<float>(y);
+            for (int x = 0; x < corrSize.width; ++x)
+            {
+                const double sum1 = integralWindowSum(top, bottom, x, support.width);
+                values[x] = static_cast<float>((values[x] - sum1 * bias) / denom[x]);
+            }
+        }
+    }
+    if (aliased)
+        corr.copyTo(dst);
+    return true;
+}
+
 static void matchTemplateMask( InputArray _img, InputArray _templ, OutputArray _result, int method, InputArray _mask )
 {
     CV_Assert(_mask.depth() == CV_8U || _mask.depth() == CV_Bool || _mask.depth() == CV_32F);
@@ -763,6 +896,9 @@ static void matchTemplateMask( InputArray _img, InputArray _templ, OutputArray _
               _img.size().width >= _templ.size().width);
 
     Mat img = _img.getMat(), templ = _templ.getMat(), mask = _mask.getMat();
+    if (matchTemplateRectMask(img, templ, _result, method, mask))
+        return;
+
     const bool binaryMask = mask.depth() == CV_8U || mask.depth() == CV_Bool;
 
     if (img.depth() == CV_8U)
