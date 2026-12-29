@@ -299,4 +299,46 @@ INSTANTIATE_TEST_CASE_P(OneD, Imgproc_PhaseCorrelatorTest_1D,
     testing::Combine(testing::Values(Size(16, 1), Size(15, 1), Size(1, 16), Size(1, 15)),
                      testing::Values(CV_32F, CV_64F)));
 
+
+TEST(Imgproc_PhaseCorrelatorTest, packed_spectrum_normalization)
+{
+    const Size sizes[] = {Size(1, 1), Size(24, 1), Size(25, 1), Size(1, 24), Size(1, 25),
+                          Size(24, 24), Size(24, 25), Size(25, 24), Size(25, 25)};
+    for (int type : {CV_32F, CV_64F})
+    {
+        const double eps = type == CV_32F ? FLT_EPSILON : DBL_EPSILON;
+        const double product = std::sqrt(eps);
+        const double amplitude = std::sqrt(product);
+        const double realWeight = product / (product + eps);
+        const double complexWeight = product * product / (product * product + eps);
+
+        for (const Size& size : sizes)
+        {
+            SCOPED_TRACE(testing::Message() << size << " type=" << type);
+            const Point delta(size.width > 1 ? 2 : 0, size.height > 1 ? 1 : 0);
+            Mat a = Mat::zeros(size, type);
+            Mat b = Mat::zeros(size, type);
+            a(Rect(0, 0, 1, 1)).setTo(amplitude);
+            b(Rect(delta.x, delta.y, 1, 1)).setTo(amplitude);
+
+            // For an impulse, every complex bin has the same weight. DC adds a
+            // constant and each Nyquist bin adds an alternating term. Their sums
+            // over the five samples in an axis are five and one, respectively.
+            const int sumX = size.width == 1 ? 1 : 5 + (size.width % 2 == 0);
+            const int sumY = size.height == 1 ? 1 : 5 + (size.height % 2 == 0);
+            const double expectedResponse = complexWeight +
+                (realWeight - complexWeight) * sumX * sumY / size.area();
+            double response = 0;
+            const Point2d shift = phaseCorrelate(a, b, noArray(), &response);
+            EXPECT_NEAR(delta.x, shift.x, 1e-5);
+            EXPECT_NEAR(delta.y, shift.y, 1e-5);
+            EXPECT_NEAR(expectedResponse, response, 1e-5);
+
+            b.setTo(0);
+            phaseCorrelate(a, b, noArray(), &response);
+            EXPECT_EQ(0.0, response);
+        }
+    }
+}
+
 }} // namespace

@@ -38,125 +38,141 @@
 
 #include "precomp.hpp"
 #include "phasecorr_internal.hpp"
+#include <limits>
 #include <vector>
 #include "opencv2/core/hal/intrin.hpp"
 
 namespace cv
 {
 
-static void magSpectrums( InputArray _src, OutputArray _dst)
+template<typename T>
+static T normalizedCrossPowerReal(T a, T b)
 {
-    Mat src = _src.getMat();
-    int depth = src.depth(), cn = src.channels(), type = src.type();
-    int rows = src.rows, cols = src.cols;
-    int j, k;
+    const T product = a * b;
+    return product / (std::abs(product) + std::numeric_limits<T>::epsilon());
+}
 
-    CV_Assert( type == CV_32FC1 || type == CV_32FC2 || type == CV_64FC1 || type == CV_64FC2 );
+template<typename T>
+static void normalizedCrossPowerPair(T& ar, T& ai, T br, T bi)
+{
+    // Match the intermediate precision of mulSpectrums, magSpectrums and divSpectrums.
+    const double conjugateIm = -(double)bi;
+    const double re = (T)((double)ar * br - (double)ai * conjugateIm);
+    const double im = (T)((double)ar * conjugateIm + (double)ai * br);
+    const double mag = (T)std::sqrt(re * re + im * im);
+    const double magSquared = mag * mag;
+    const double denom = magSquared + std::numeric_limits<T>::epsilon();
+    ar = (T)((re * mag + im * 0.0) / denom);
+    ai = (T)((im * mag - re * 0.0) / denom);
+}
 
-    if(src.depth() == CV_32F)
-        _dst.create( src.rows, src.cols, CV_32FC1 );
-    else
-        _dst.create( src.rows, src.cols, CV_64FC1 );
+#if CV_SIMD_64F || CV_SIMD_SCALABLE_64F
+static inline void crossPowerProduct(const v_float64& ar, const v_float64& ai,
+                                     const v_float64& br, const v_float64& bi,
+                                     v_float64& re, v_float64& im)
+{
+    const v_float64 conjugateIm = v_xor(bi, vx_setall_f64(-0.0));
+    re = v_fma(ar, br, v_mul(ai, bi));
+    im = v_fma(ar, conjugateIm, v_mul(ai, br));
+}
 
-    Mat dst = _dst.getMat();
-    dst.setTo(0);//Mat elements are not equal to zero by default!
+static inline void normalizeCrossPower(v_float64& re, v_float64& im,
+                                       const v_float64& mag, const v_float64& eps)
+{
+    // The magnitude's imaginary component is zero in the packed spectrum.
+    const v_float64 zero = vx_setzero_f64();
+    const v_float64 denom = v_add(v_mul(mag, mag), eps);
+    const v_float64 numerRe = v_fma(re, mag, v_mul(im, zero));
+    const v_float64 numerIm = v_fma(im, mag, v_mul(re, vx_setall_f64(-0.0)));
+    re = v_div(numerRe, denom);
+    im = v_div(numerIm, denom);
+}
+#endif
 
-    bool is_1d = (rows == 1 || (cols == 1 && src.isContinuous() && dst.isContinuous()));
-
-    if( is_1d )
-        cols = cols + rows - 1, rows = 1;
-
-    int ncols = cols*cn;
-    int j0 = cn == 1;
-    int j1 = ncols - (cols % 2 == 0 && cn == 1);
-
-    if( depth == CV_32F )
+static int normalizedCrossPowerRow(float* a, const float* b, int end)
+{
+    int j = 1;
+#if CV_SIMD_64F || CV_SIMD_SCALABLE_64F
+    const int step = 2 * VTraits<v_float32>::vlanes();
+    const v_float64 eps = vx_setall_f64(FLT_EPSILON);
+    for (; j <= end - step; j += step)
     {
-        const float* dataSrc = src.ptr<float>();
-        float* dataDst = dst.ptr<float>();
-
-        size_t stepSrc = src.step/sizeof(dataSrc[0]);
-        size_t stepDst = dst.step/sizeof(dataDst[0]);
-
-        if( !is_1d && cn == 1 )
-        {
-            for( k = 0; k < (cols % 2 ? 1 : 2); k++ )
-            {
-                if( k == 1 )
-                    dataSrc += cols - 1, dataDst += cols - 1;
-                dataDst[0] = (float)std::abs(dataSrc[0]);
-                if( rows % 2 == 0 )
-                    dataDst[(rows-1)*stepDst] = (float)std::abs(dataSrc[(rows-1)*stepSrc]);
-
-                for( j = 1; j <= rows - 2; j += 2 )
-                {
-                    dataDst[j*stepDst] = (float)std::sqrt((double)dataSrc[j*stepSrc]*dataSrc[j*stepSrc] +
-                                                          (double)dataSrc[(j+1)*stepSrc]*dataSrc[(j+1)*stepSrc]);
-                }
-
-                if( k == 1 )
-                    dataSrc -= cols - 1, dataDst -= cols - 1;
-            }
-        }
-
-        for( ; rows--; dataSrc += stepSrc, dataDst += stepDst )
-        {
-            if( is_1d && cn == 1 )
-            {
-                dataDst[0] = (float)std::abs(dataSrc[0]);
-                if( cols % 2 == 0 )
-                    dataDst[j1] = (float)std::abs(dataSrc[j1]);
-            }
-
-            for( j = j0; j < j1; j += 2 )
-            {
-                dataDst[j] = (float)std::sqrt((double)dataSrc[j]*dataSrc[j] + (double)dataSrc[j+1]*dataSrc[j+1]);
-            }
-        }
+        v_float32 ar, ai, br, bi;
+        v_load_deinterleave(a + j, ar, ai);
+        v_load_deinterleave(b + j, br, bi);
+        v_float64 re0, im0, re1, im1;
+        crossPowerProduct(v_cvt_f64(ar), v_cvt_f64(ai), v_cvt_f64(br), v_cvt_f64(bi), re0, im0);
+        crossPowerProduct(v_cvt_f64_high(ar), v_cvt_f64_high(ai),
+                          v_cvt_f64_high(br), v_cvt_f64_high(bi), re1, im1);
+        const v_float32 re = v_cvt_f32(re0, re1);
+        const v_float32 im = v_cvt_f32(im0, im1);
+        re0 = v_cvt_f64(re);
+        re1 = v_cvt_f64_high(re);
+        im0 = v_cvt_f64(im);
+        im1 = v_cvt_f64_high(im);
+        const v_float32 mag = v_cvt_f32(v_magnitude(re0, im0), v_magnitude(re1, im1));
+        normalizeCrossPower(re0, im0, v_cvt_f64(mag), eps);
+        normalizeCrossPower(re1, im1, v_cvt_f64_high(mag), eps);
+        v_store_interleave(a + j, v_cvt_f32(re0, re1), v_cvt_f32(im0, im1));
     }
-    else
+#else
+    CV_UNUSED(a); CV_UNUSED(b); CV_UNUSED(end);
+#endif
+    return j;
+}
+
+static int normalizedCrossPowerRow(double* a, const double* b, int end)
+{
+    int j = 1;
+#if CV_SIMD_64F || CV_SIMD_SCALABLE_64F
+    const int step = 2 * VTraits<v_float64>::vlanes();
+    const v_float64 eps = vx_setall_f64(DBL_EPSILON);
+    for (; j <= end - step; j += step)
     {
-        const double* dataSrc = src.ptr<double>();
-        double* dataDst = dst.ptr<double>();
+        v_float64 ar, ai, br, bi, re, im;
+        v_load_deinterleave(a + j, ar, ai);
+        v_load_deinterleave(b + j, br, bi);
+        crossPowerProduct(ar, ai, br, bi, re, im);
+        normalizeCrossPower(re, im, v_magnitude(re, im), eps);
+        v_store_interleave(a + j, re, im);
+    }
+#else
+    CV_UNUSED(a); CV_UNUSED(b); CV_UNUSED(end);
+#endif
+    return j;
+}
 
-        size_t stepSrc = src.step/sizeof(dataSrc[0]);
-        size_t stepDst = dst.step/sizeof(dataDst[0]);
+template<typename T>
+static void normalizedCrossPowerSpectrum(Mat& a, const Mat& b)
+{
+    // Single-channel packed spectra can be flattened only for contiguous column vectors.
+    const bool is1d = a.rows == 1 || (a.cols == 1 && a.isContinuous() && b.isContinuous());
+    const int rows = is1d ? 1 : a.rows;
+    const int cols = is1d ? a.cols + a.rows - 1 : a.cols;
+    const bool evenCols = cols % 2 == 0;
+    const int end = cols - evenCols;
+    for (int y = 0; y < rows; ++y)
+    {
+        T* ar = a.ptr<T>(y);
+        const T* br = b.ptr<T>(y);
+        for (int j = normalizedCrossPowerRow(ar, br, end); j < end; j += 2)
+            normalizedCrossPowerPair(ar[j], ar[j + 1], br[j], br[j + 1]);
+    }
 
-        if( !is_1d && cn == 1 )
-        {
-            for( k = 0; k < (cols % 2 ? 1 : 2); k++ )
-            {
-                if( k == 1 )
-                    dataSrc += cols - 1, dataDst += cols - 1;
-                dataDst[0] = std::abs(dataSrc[0]);
-                if( rows % 2 == 0 )
-                    dataDst[(rows-1)*stepDst] = std::abs(dataSrc[(rows-1)*stepSrc]);
-
-                for( j = 1; j <= rows - 2; j += 2 )
-                {
-                    dataDst[j*stepDst] = std::sqrt(dataSrc[j*stepSrc]*dataSrc[j*stepSrc] +
-                                                   dataSrc[(j+1)*stepSrc]*dataSrc[(j+1)*stepSrc]);
-                }
-
-                if( k == 1 )
-                    dataSrc -= cols - 1, dataDst -= cols - 1;
-            }
-        }
-
-        for( ; rows--; dataSrc += stepSrc, dataDst += stepDst )
-        {
-            if( is_1d && cn == 1 )
-            {
-                dataDst[0] = std::abs(dataSrc[0]);
-                if( cols % 2 == 0 )
-                    dataDst[j1] = std::abs(dataSrc[j1]);
-            }
-
-            for( j = j0; j < j1; j += 2 )
-            {
-                dataDst[j] = std::sqrt(dataSrc[j]*dataSrc[j] + dataSrc[j+1]*dataSrc[j+1]);
-            }
-        }
+    // The first and (for even widths) last columns contain vertically packed pairs.
+    // In a one-dimensional transform, these boundary slots are both real.
+    for (int x = 0; x < (evenCols ? 2 : 1); ++x)
+    {
+        const int offset = x == 0 ? 0 : end;
+        T* ar = a.ptr<T>() + offset;
+        const T* br = b.ptr<T>() + offset;
+        const size_t stepA = a.step1(), stepB = b.step1();
+        ar[0] = normalizedCrossPowerReal(ar[0], br[0]);
+        for (int y = 1; y < rows - 1; y += 2)
+            normalizedCrossPowerPair(ar[y * stepA], ar[(y + 1) * stepA],
+                                     br[y * stepB], br[(y + 1) * stepB]);
+        if (rows % 2 == 0)
+            ar[(rows - 1) * stepA] = normalizedCrossPowerReal(ar[(rows - 1) * stepA], br[(rows - 1) * stepB]);
     }
 }
 
@@ -366,7 +382,7 @@ cv::Point2d cv::phaseCorrelate(InputArray _src1, InputArray _src2, InputArray _w
         multiply(window, src2, padded2);
     }
 
-    Mat FFT1, FFT2, P, Pm, C;
+    Mat C, FFT2;
 
     // perform window multiplication if available
     if(!paddedWin.empty())
@@ -378,13 +394,14 @@ cv::Point2d cv::phaseCorrelate(InputArray _src1, InputArray _src2, InputArray _w
 
     // execute phase correlation equation
     // Reference: https://en.wikipedia.org/wiki/Phase_correlation
-    dft(padded1, FFT1, DFT_REAL_OUTPUT);
+    dft(padded1, C, DFT_REAL_OUTPUT);
     dft(padded2, FFT2, DFT_REAL_OUTPUT);
 
-    mulSpectrums(FFT1, FFT2, P, 0, true);
-
-    magSpectrums(P, Pm);
-    divSpectrums(P, Pm, C, 0, false); // FF* / |FF*| (phase correlation equation completed here...)
+    if (C.depth() == CV_32F)
+        normalizedCrossPowerSpectrum<float>(C, FFT2);
+    else
+        normalizedCrossPowerSpectrum<double>(C, FFT2);
+    FFT2.release();
 
     idft(C, C); // gives us the nice peak shift location...
 
